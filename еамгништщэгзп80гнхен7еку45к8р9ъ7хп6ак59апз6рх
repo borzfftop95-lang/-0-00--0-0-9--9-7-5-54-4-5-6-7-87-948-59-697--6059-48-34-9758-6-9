@@ -1,0 +1,1109 @@
+import asyncio
+import logging
+import random
+import re
+import sqlite3
+import time
+from datetime import datetime, timedelta
+from typing import Any, Awaitable, Callable, Dict
+
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, types
+from aiogram.enums import ParseMode
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    CallbackQuery,
+    ChatPermissions,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LabeledPrice,
+    Message,
+    PreCheckoutQuery,
+    ReactionTypeEmoji,
+    TelegramObject,
+)
+
+# --- КОНФИГУРАЦИЯ ---
+BOT_TOKEN = "8831995961:AAFXB0ROfcmtfwSuzJxBPPz0TLvMRgWuKGQ"
+BOT_USERNAME = "brgroup_helperbot"
+OWNERS_IDS = {7438196141, 6904439627}
+MINING_COOLDOWN = 2 * 3600
+
+ADMIN_PERMS_CACHE = {}
+
+logging.basicConfig(level=logging.INFO)
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher()
+
+# --- БАЗА ДАННЫХ ---
+conn = sqlite3.connect("bot_database.db", check_same_thread=False)
+cursor = conn.cursor()
+
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    username TEXT,
+    first_name TEXT,
+    babl_coins REAL DEFAULT 0.0,
+    premium_babl INTEGER DEFAULT 0,
+    last_mining INTEGER DEFAULT 0,
+    reputation INTEGER DEFAULT 0,
+    warns INTEGER DEFAULT 0,
+    role TEXT DEFAULT 'Участник',
+    first_seen TEXT,
+    last_seen INTEGER
+)
+""")
+
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS messages_stat (
+    user_id INTEGER,
+    chat_id INTEGER,
+    date TEXT,
+    count INTEGER DEFAULT 0,
+    PRIMARY KEY (user_id, chat_id, date)
+)
+""")
+
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS chat_settings (
+    chat_id INTEGER PRIMARY KEY,
+    rules TEXT DEFAULT 'Правила не установлены.',
+    greeting TEXT DEFAULT 'Приветствуем вас в нашем чат боте BRGROUP!'
+)
+""")
+conn.commit()
+
+
+# --- ВПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ДЛЯ ПАРСИНГА ВРЕМЕНИ И ПРИЧИНЫ ---
+def plural_ru(n: int, one: str, two: str, five: str) -> str:
+    n_abs = abs(n) % 100
+    n1 = n_abs % 10
+    if 10 < n_abs < 20:
+        return five
+    if 1 < n1 < 5:
+        return two
+    if n1 == 1:
+        return one
+    return five
+
+
+def format_time_ru(val: int, unit: str) -> str:
+    if unit == "sec":
+        return f"{val} {plural_ru(val, 'секунду', 'секунды', 'секунд')}"
+    elif unit == "min":
+        return f"{val} {plural_ru(val, 'минуту', 'минуты', 'минут')}"
+    elif unit == "hour":
+        return f"{val} {plural_ru(val, 'час', 'часа', 'часов')}"
+    elif unit == "day":
+        return f"{val} {plural_ru(val, 'день', 'дня', 'дней')}"
+    return f"{val} минут"
+
+
+def parse_punishment_args(text: str) -> tuple[int | None, str | None, str | None]:
+    cleaned = text.strip()
+    for prefix in ["выдать мут", "+мут", "/mut", "мут", "+бан", "бан"]:
+        if cleaned.lower().startswith(prefix):
+            cleaned = cleaned[len(prefix):].strip()
+            break
+
+    pattern = r"^(\d+)\s*(секунд\w*|сек|с|s|минут\w*|мин|м|m|часов|часа|час|ч|h|дней|дня|день|дн|д|d)?(?:\s+|$)"
+    match = re.match(pattern, cleaned, re.IGNORECASE)
+
+    duration_sec = None
+    duration_str = None
+    reason = None
+
+    if match:
+        val = int(match.group(1))
+        unit_raw = (match.group(2) or "").lower()
+
+        if unit_raw in ["с", "сек", "s"] or unit_raw.startswith("секунд"):
+            duration_sec = val
+            duration_str = format_time_ru(val, "sec")
+        elif unit_raw in ["ч", "час", "h"] or unit_raw.startswith("час"):
+            duration_sec = val * 3600
+            duration_str = format_time_ru(val, "hour")
+        elif unit_raw in ["д", "дн", "d"] or unit_raw.startswith(("ден", "дня", "дней")):
+            duration_sec = val * 86400
+            duration_str = format_time_ru(val, "day")
+        else:
+            duration_sec = val * 60
+            duration_str = format_time_ru(val, "min")
+
+        reason = cleaned[match.end():].strip()
+    else:
+        reason = cleaned.strip()
+
+    if not reason:
+        reason = None
+
+    return duration_sec, duration_str, reason
+
+
+async def schedule_unpunish(chat_id: int, chat_title: str, user_id: int, target_uname: str, duration_sec: int, punishment_type: str):
+    await asyncio.sleep(duration_sec)
+    try:
+        if punishment_type == "mut":
+            await bot.restrict_chat_member(
+                chat_id,
+                user_id,
+                permissions=ChatPermissions(
+                    can_send_messages=True,
+                    can_send_media_messages=True,
+                    can_send_other_messages=True,
+                    can_add_web_page_previews=True,
+                ),
+            )
+            chat_text = f"🔵 {target_uname} срок действия мута закончился, и вы снова можете общаться в чате!"
+            dm_text = f"🔵 {target_uname} срок действия мута в чате «{chat_title}» закончился, и вы снова можете общаться в чате!"
+        elif punishment_type == "ban":
+            await bot.unban_chat_member(chat_id, user_id, only_if_banned=True)
+            chat_text = f"🔵 Пользователь {target_uname} автоматически разблокировался!\nНе нарушайте больше правила!"
+            dm_text = f"🔵 Вы автоматически разблокировались в чате «{chat_title}»!\nНе нарушайте больше правила!"
+
+        try:
+            await bot.send_message(chat_id, chat_text)
+        except Exception:
+            pass
+
+        try:
+            await bot.send_message(user_id, dm_text)
+        except Exception:
+            pass
+
+    except Exception as e:
+        logging.error(f"Ошибка при автоматическом снятии наказания: {e}")
+
+
+def db_get_user(user: types.User):
+    now_ts = int(time.time())
+    now_date = datetime.now().strftime("%d.%m.%y")
+    cursor.execute("SELECT * FROM users WHERE user_id = ?", (user.id,))
+    row = cursor.fetchone()
+    if not row:
+        username = f"@{user.username}" if user.username else user.first_name
+        cursor.execute(
+            """INSERT INTO users 
+            (user_id, username, first_name, babl_coins, premium_babl, last_mining, reputation, warns, role, first_seen, last_seen)
+            VALUES (?, ?, ?, 0.0, 0, 0, 0, 0, 'Участник', ?, ?)""",
+            (user.id, username, user.first_name, now_date, now_ts),
+        )
+        conn.commit()
+        cursor.execute("SELECT * FROM users WHERE user_id = ?", (user.id,))
+        row = cursor.fetchone()
+    else:
+        username = f"@{user.username}" if user.username else user.first_name
+        cursor.execute("UPDATE users SET username = ?, last_seen = ? WHERE user_id = ?", (username, now_ts, user.id))
+        conn.commit()
+    return row
+
+
+def update_activity(user_id: int, chat_id: int):
+    today = datetime.now().strftime("%Y-%m-%d")
+    cursor.execute(
+        """
+        INSERT INTO messages_stat (user_id, chat_id, date, count) 
+        VALUES (?, ?, ?, 1)
+        ON CONFLICT(user_id, chat_id, date) DO UPDATE SET count = count + 1
+    """,
+        (user_id, chat_id, today),
+    )
+    conn.commit()
+
+
+def get_user_activity(user_id: int, chat_id: int):
+    now = datetime.now()
+    today_str = now.strftime("%Y-%m-%d")
+    week_ago = (now - timedelta(days=7)).strftime("%Y-%m-%d")
+    month_ago = (now - timedelta(days=30)).strftime("%Y-%m-%d")
+
+    cursor.execute("SELECT count FROM messages_stat WHERE user_id=? AND chat_id=? AND date=?", (user_id, chat_id, today_str))
+    r_day = cursor.fetchone()
+    day_cnt = r_day[0] if r_day else 0
+
+    cursor.execute("SELECT SUM(count) FROM messages_stat WHERE user_id=? AND chat_id=? AND date >= ?", (user_id, chat_id, week_ago))
+    r_week = cursor.fetchone()
+    week_cnt = r_week[0] if r_week and r_week[0] else 0
+
+    cursor.execute("SELECT SUM(count) FROM messages_stat WHERE user_id=? AND chat_id=? AND date >= ?", (user_id, chat_id, month_ago))
+    r_month = cursor.fetchone()
+    month_cnt = r_month[0] if r_month and r_month[0] else 0
+
+    cursor.execute("SELECT SUM(count) FROM messages_stat WHERE user_id=? AND chat_id=?", (user_id, chat_id))
+    r_all = cursor.fetchone()
+    all_cnt = r_all[0] if r_all and r_all[0] else 0
+
+    return day_cnt, week_cnt, month_cnt, all_cnt
+
+
+# --- MIDDLEWARE ---
+class ActivityMiddleware(BaseMiddleware):
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, Dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: Dict[str, Any]
+    ) -> Any:
+        if isinstance(event, Message) and event.from_user and not event.from_user.is_bot:
+            db_get_user(event.from_user)
+            if event.chat.type in ("group", "supergroup"):
+                update_activity(event.from_user.id, event.chat.id)
+        return await handler(event, data)
+
+dp.message.outer_middleware(ActivityMiddleware())
+
+
+# --- КЛАВИАТУРЫ ---
+def get_main_menu_keyboard(user_id: int):
+    buttons = [
+        [InlineKeyboardButton(text="➕ Добавить бота в чат", url=f"https://t.me/{BOT_USERNAME}?startgroup=true")],
+        [InlineKeyboardButton(text="📜 Команды и инструкции", callback_data="pm_commands")],
+        [InlineKeyboardButton(text="🛒 Магазин Babls", callback_data="pm_shop"), InlineKeyboardButton(text="🛠 Тех. поддержка", callback_data="pm_support")]
+    ]
+    if user_id in OWNERS_IDS:
+        buttons.append([InlineKeyboardButton(text="👑 Меню Владельца (Управление)", callback_data="pm_owner")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def get_shop_keyboard(user_id: int):
+    buttons = []
+    if user_id in OWNERS_IDS:
+        buttons.append([InlineKeyboardButton(text="👑 100.000 Babls — 1 ⭐️ (Только Владельцам)", callback_data="buy_babl_100000")])
+
+    buttons.extend([
+        [InlineKeyboardButton(text="100 Babls — 15 ⭐️", callback_data="buy_babl_100")],
+        [InlineKeyboardButton(text="150 Babls — 25 ⭐️", callback_data="buy_babl_150")],
+        [InlineKeyboardButton(text="300 Babls — 50 ⭐️", callback_data="buy_babl_300")],
+        [InlineKeyboardButton(text="400 Babls — 100 ⭐️", callback_data="buy_babl_400")],
+        [InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="pm_main_menu")]
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def get_back_keyboard():
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="pm_main_menu")]
+        ]
+    )
+
+
+# --- ОБРАБОТЧИКИ МЕНЮ В ЛС ---
+@dp.message(CommandStart())
+@dp.message(F.text.lower().in_({"меню", "/menu", "start"}))
+async def main_menu_handler(message: Message):
+    if message.chat.type != "private":
+        await message.reply("Я работаю в основном в группах! Добавьте меня в чат, чтобы использовать функции майнинга и модерации.")
+        return
+
+    text = (
+        "Приветствуем вас в нашем чат боте BRGROUP!\n"
+        "Ниже написано то что мы можем вам предложить!\n\n"
+        "1.Как установить бота - инструкция установки.\n"
+        "2.Список команд доступные в боте.\n"
+        "3.Майнинг babl coins.\n"
+        "4.Какие есть бонусы для участников чата.\n\n"
+        "📦Официальный телеграм канал бота с его описанием\n"
+        "🎙️Официальный телеграм чат бота с живыми людьми"
+    )
+    await message.reply(text, reply_markup=get_main_menu_keyboard(message.from_user.id))
+
+
+@dp.callback_query(F.data == "pm_main_menu")
+async def cb_main_menu(call: CallbackQuery):
+    text = (
+        "Приветствуем вас в нашем чат боте BRGROUP!\n"
+        "Ниже написано то что мы можем вам предложить!\n\n"
+        "1.Как установить бота - инструкция установки.\n"
+        "2.Список команд доступные в боте.\n"
+        "3.Майнинг babl coins.\n"
+        "4.Какие есть бонусы для участников чата.\n\n"
+        "📦Официальный телеграм канал бота с его описанием\n"
+        "🎙️Официальный телеграм чат бота с живыми людьми"
+    )
+    await call.message.edit_text(text, reply_markup=get_main_menu_keyboard(call.from_user.id))
+    await call.answer()
+
+
+@dp.callback_query(F.data == "pm_owner")
+async def cb_owner_menu(call: CallbackQuery):
+    if call.from_user.id not in OWNERS_IDS:
+        await call.answer("❌ У вас нет доступа к меню владельцев!", show_alert=True)
+        return
+
+    text = (
+        "👑 **Панель управления Владельца**\n\n"
+        "💰 **Команды выдачи баланса (ответом на сообщение):**\n"
+        "• `+баблы 500` или `выдать баблы 1000` — Выдача обычных Babl Coins\n"
+        "• `+прем баблы 5` или `выдать премиум баблы 2` — Выдача Премиум Баблов ☢️\n\n"
+        "🌟 **Специальные акции:**\n"
+        "Вам доступен скрытый пакет в магазине: **100.000 Babls всего за 1 ⭐️**."
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🛒 Открыть Магазин (Владелец)", callback_data="pm_shop")],
+            [InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="pm_main_menu")]
+        ]
+    )
+    await call.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.MARKDOWN)
+    await call.answer()
+
+
+@dp.callback_query(F.data == "pm_commands")
+async def cb_commands(call: CallbackQuery):
+    text = (
+        "📜 **Список доступных команд:**\n\n"
+        "⛏ **Игры и экономика:**\n"
+        "• `майнинг` / `майн` — добыча babl coins (КД 2 часа)\n"
+        "• `инв` / `мешок` — просмотр содержимого кошелька\n"
+        "• `топ` / `общий топ` — топ игроков по балансу\n"
+        "• `кто я` / `кто ты` — ваша личная статистика\n"
+        "• `купить баблы` — магазин монет за Telegram Stars\n\n"
+        "🛡 **Модерация (в чате ответом на сообщение):**\n"
+        "• `мут 10м` / `+мут 1 час` — замутить пользователя\n"
+        "• `снять мут` / `говори` — размутить пользователя\n"
+        "• `бан 1 день` / `разбанить` — заблокировать/разблокировать\n"
+        "• `кик` — исключить из чата\n"
+        "• `пред` / `варн` — выдать предупреждение\n"
+        "• `+тг админ` — управление правами администратора\n\n"
+        "📊 **Статистика чата:**\n"
+        "• `стата` — активность за сегодня\n"
+        "• `стата вся` — активность за всё время\n"
+        "• `правила` — просмотр правил чата"
+    )
+    await call.message.edit_text(text, reply_markup=get_back_keyboard(), parse_mode=ParseMode.MARKDOWN)
+    await call.answer()
+
+
+@dp.callback_query(F.data == "pm_support")
+async def cb_support(call: CallbackQuery):
+    text = (
+        "🛠 **Техническая поддержка**\n\n"
+        "Если у вас возникли вопросы, ошибки в работе бота или проблемы с оплатой Telegram Stars, "
+        "напишите напрямую создателям бота:\n"
+        "👨‍💻 Владельцы: @z3mlyack"
+    )
+    await call.message.edit_text(text, reply_markup=get_back_keyboard(), parse_mode=ParseMode.MARKDOWN)
+    await call.answer()
+
+
+@dp.callback_query(F.data == "pm_shop")
+async def cb_shop_pm(call: CallbackQuery):
+    await call.message.edit_text("🛒 **Магазин Babl Coins за Telegram Stars:**", reply_markup=get_shop_keyboard(call.from_user.id), parse_mode=ParseMode.MARKDOWN)
+    await call.answer()
+
+
+# --- ПОКУПКА БАБЛОВ ---
+@dp.message(F.text.lower().in_({"купить баблы", "магазин", "донат"}))
+async def shop_menu(message: Message):
+    await message.reply(
+        "🛒 **Магазин Babl Coins за Telegram Stars:**\n\nВыберите нужный пакет для покупки:",
+        reply_markup=get_shop_keyboard(message.from_user.id),
+        parse_mode=ParseMode.MARKDOWN
+    )
+
+
+@dp.callback_query(F.data.startswith("buy_babl_"))
+async def process_buy_babl_stars(call: CallbackQuery):
+    amount_map = {
+        "buy_babl_100": (100, 15),
+        "buy_babl_150": (150, 25),
+        "buy_babl_300": (300, 50),
+        "buy_babl_400": (400, 100),
+        "buy_babl_100000": (100000, 1)
+    }
+
+    if call.data == "buy_babl_100000" and call.from_user.id not in OWNERS_IDS:
+        await call.answer("❌ Данное предложение доступно только владельцам бота!", show_alert=True)
+        return
+
+    data = amount_map.get(call.data)
+    if data:
+        babl_amount, stars_cost = data
+        await call.message.answer_invoice(
+            title=f"Покупка {babl_amount:,} Babl Coins",
+            description=f"Пополнение баланса на {babl_amount:,} babls",
+            payload=f"buy_babl_{babl_amount}",
+            provider_token="",
+            currency="XTR",
+            prices=[LabeledPrice(label=f"{babl_amount:,} Babls", amount=stars_cost)]
+        )
+    await call.answer()
+
+
+@dp.callback_query(F.data == "buy_skip_cd")
+async def process_skip_cd_stars(call: CallbackQuery):
+    await call.message.answer_invoice(
+        title="Сброс КД майнинга",
+        description="Мгновенный сброс таймера ожидания майнинга (2 часа)",
+        payload="skip_cooldown_payload",
+        provider_token="",
+        currency="XTR",
+        prices=[LabeledPrice(label="Сброс КД", amount=10)]
+    )
+    await call.answer()
+
+
+@dp.pre_checkout_query()
+async def process_pre_checkout(pre_checkout_query: PreCheckoutQuery):
+    await pre_checkout_query.answer(ok=True)
+
+
+@dp.message(F.successful_payment)
+async def process_successful_payment(message: Message):
+    payment = message.successful_payment
+    payload = payment.invoice_payload
+    user = message.from_user
+    db_u = db_get_user(user)
+
+    if payload == "skip_cooldown_payload":
+        cursor.execute("UPDATE users SET last_mining = 0 WHERE user_id = ?", (user.id,))
+        conn.commit()
+        await message.reply("⚡ КД майнинга успешно сброшено! Вы можете прямо сейчас использовать команду «майнинг».")
+
+    elif payload.startswith("buy_babl_"):
+        babl_added = float(payload.replace("buy_babl_", ""))
+        new_balance = db_u[3] + babl_added
+        cursor.execute("UPDATE users SET babl_coins = ? WHERE user_id = ?", (new_balance, user.id))
+        conn.commit()
+        await message.reply(f"✅ Оплата прошла успешно!\nВам начислено **{babl_added:,.0f} babls**.\nВаш текущий баланс: **{new_balance:,.2f} babls**", parse_mode=ParseMode.MARKDOWN)
+
+
+# --- ВЫДАЧА ОБЫЧНЫХ И ПРЕМИУМ БАБЛОВ ВЛАДЕЛЬЦАМИ ---
+@dp.message(F.text.lower().startswith(("+баблы", "выдать баблы", "+бабл")))
+async def give_babl_cmd(message: Message):
+    if message.from_user.id not in OWNERS_IDS:
+        await message.reply("❌ Эта команда доступна только владельцам бота!")
+        return
+
+    if not message.reply_to_message:
+        await message.reply("Команду необходимо отправлять ответом на сообщение пользователя!")
+        return
+
+    args = message.text.split()
+    if len(args) < 2:
+        await message.reply("Укажите количество! Пример: `+баблы 100`", parse_mode=ParseMode.MARKDOWN)
+        return
+
+    try:
+        amount = float(args[-1])
+    except ValueError:
+        await message.reply("Некорректное число!")
+        return
+
+    target = message.reply_to_message.from_user
+    db_target = db_get_user(target)
+    new_balance = db_target[3] + amount
+
+    cursor.execute("UPDATE users SET babl_coins = ? WHERE user_id = ?", (new_balance, target.id))
+    conn.commit()
+
+    uname = f"@{target.username}" if target.username else target.first_name
+    await message.reply(f"✅ Владелец начислил **{amount:,.0f} babls** пользователю **{uname}**!\nНовый баланс: **{new_balance:,.2f} babls**", parse_mode=ParseMode.MARKDOWN)
+
+
+@dp.message(F.text.lower().startswith(("+прем баблы", "выдать премиум баблы", "+премиум баблы", "+прем", "+премиум")))
+async def give_premium_babl_cmd(message: Message):
+    if message.from_user.id not in OWNERS_IDS:
+        await message.reply("❌ Эта команда доступна только владельцам бота!")
+        return
+
+    if not message.reply_to_message:
+        await message.reply("Команду необходимо отправлять ответом на сообщение пользователя!")
+        return
+
+    args = message.text.split()
+    if len(args) < 2:
+        await message.reply("Укажите количество! Пример: `+прем баблы 5`", parse_mode=ParseMode.MARKDOWN)
+        return
+
+    try:
+        amount = int(args[-1])
+    except ValueError:
+        await message.reply("Некорректное число! Укажите целое число.")
+        return
+
+    target = message.reply_to_message.from_user
+    db_target = db_get_user(target)
+    new_prem_balance = db_target[4] + amount
+
+    cursor.execute("UPDATE users SET premium_babl = ? WHERE user_id = ?", (new_prem_balance, target.id))
+    conn.commit()
+
+    uname = f"@{target.username}" if target.username else target.first_name
+    await message.reply(
+        f"✅ Владелец начислил **{amount} премиум баблов** пользователю **{uname}**!\n"
+        f"Всего премиум баблов у пользователя: ☢️ **{new_prem_balance}**",
+        parse_mode=ParseMode.MARKDOWN
+    )
+
+
+# --- ИНВЕНТАРЬ / МЕШОК ---
+@dp.message(F.text.lower().in_({"инв", "мешок", "инвентарь", "кошелек", "кошелёк"}))
+async def inventory_handler(message: Message):
+    target = message.reply_to_message.from_user if message.reply_to_message else message.from_user
+    db_u = db_get_user(target)
+    uname = f"@{target.username}" if target.username else target.first_name
+
+    text = (
+        f"💰В кошельке у {uname}:\n"
+        f"💵{db_u[3]:.2f} Bablov\n"
+        f"💎{db_u[4]} premium babls\n\n"
+        f"Купить запасы можно в боте brgroup - chat helper"
+    )
+    await message.reply(text)
+
+
+# --- ИНТЕРАКТИВНОЕ МЕНЮ НАЗНАЧЕНИЯ «+ТГ АДМИН» С ✔️ И ➖ ---
+def build_admin_keyboard(chat_id: int, target_id: int):
+    perms = ADMIN_PERMS_CACHE.get((chat_id, target_id), {
+        "adm_prof": False,
+        "adm_del": True,
+        "adm_ban": True,
+        "adm_inv": True,
+        "adm_pin": True,
+        "adm_stream": False,
+        "adm_anon": False,
+        "adm_tags": False,
+    })
+
+    def icon(key):
+        return "✔️" if perms.get(key, False) else "➖"
+
+    keyboard = [
+        [InlineKeyboardButton(text="— Назначение админов —", callback_data="none")],
+        [
+            InlineKeyboardButton(text=f"{icon('adm_prof')} Профиль группы", callback_data=f"tgadm:{target_id}:adm_prof"),
+            InlineKeyboardButton(text=f"{icon('adm_del')} Удаление смс", callback_data=f"tgadm:{target_id}:adm_del")
+        ],
+        [
+            InlineKeyboardButton(text=f"{icon('adm_ban')} Баны", callback_data=f"tgadm:{target_id}:adm_ban"),
+            InlineKeyboardButton(text=f"{icon('adm_inv')} Инвайты", callback_data=f"tgadm:{target_id}:adm_inv")
+        ],
+        [
+            InlineKeyboardButton(text=f"{icon('adm_pin')} Закрепы", callback_data=f"tgadm:{target_id}:adm_pin"),
+            InlineKeyboardButton(text=f"{icon('adm_stream')} Трансляции", callback_data=f"tgadm:{target_id}:adm_stream")
+        ],
+        [
+            InlineKeyboardButton(text=f"{icon('adm_anon')} Анонимность", callback_data=f"tgadm:{target_id}:adm_anon"),
+            InlineKeyboardButton(text=f"{icon('adm_tags')} Теги", callback_data=f"tgadm:{target_id}:adm_tags")
+        ],
+        [InlineKeyboardButton(text="Разжаловать", callback_data=f"tgadm:{target_id}:dismiss")]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=keyboard)
+
+
+@dp.message(F.text.startswith("+тг админ"))
+async def tg_admin_cmd(message: Message):
+    if not message.reply_to_message:
+        await message.reply("Команду необходимо отправлять ответом на сообщение пользователя!")
+        return
+
+    target = message.reply_to_message.from_user
+    chat_id = message.chat.id
+
+    ADMIN_PERMS_CACHE[(chat_id, target.id)] = {
+        "adm_prof": False,
+        "adm_del": True,
+        "adm_ban": True,
+        "adm_inv": True,
+        "adm_pin": True,
+        "adm_stream": False,
+        "adm_anon": False,
+        "adm_tags": False,
+    }
+
+    try:
+        await bot.promote_chat_member(
+            chat_id=chat_id,
+            user_id=target.id,
+            can_delete_messages=True,
+            can_restrict_members=True,
+            can_invite_users=True,
+            can_pin_messages=True,
+        )
+        name = f"@{target.username}" if target.username else target.first_name
+        kb = build_admin_keyboard(chat_id, target.id)
+        await message.reply(f"✅ **{name}** успешно назначен тг-администратором", reply_markup=kb, parse_mode=ParseMode.MARKDOWN)
+    except Exception as e:
+        await message.reply(f"❌ Ошибка выдачи админки: {e}")
+
+
+@dp.callback_query(F.data.startswith("tgadm:"))
+async def tg_admin_toggle_cb(call: CallbackQuery):
+    parts = call.data.split(":")
+    target_id = int(parts[1])
+    action = parts[2]
+    chat_id = call.message.chat.id
+
+    if (chat_id, target_id) not in ADMIN_PERMS_CACHE:
+        ADMIN_PERMS_CACHE[(chat_id, target_id)] = {
+            "adm_prof": False, "adm_del": True, "adm_ban": True,
+            "adm_inv": True, "adm_pin": True, "adm_stream": False,
+            "adm_anon": False, "adm_tags": False,
+        }
+
+    perms = ADMIN_PERMS_CACHE[(chat_id, target_id)]
+
+    if action == "dismiss":
+        for k in perms:
+            perms[k] = False
+        try:
+            await bot.promote_chat_member(
+                chat_id=chat_id,
+                user_id=target_id,
+                is_anonymous=False, can_change_info=False, can_post_messages=False,
+                can_edit_messages=False, can_delete_messages=False, can_restrict_members=False,
+                can_invite_users=False, can_pin_messages=False, can_promote_members=False,
+                can_manage_video_chats=False, can_manage_topics=False
+            )
+        except Exception:
+            pass
+        await call.answer("Пользователь разжалован!", show_alert=True)
+    else:
+        perms[action] = not perms[action]
+        try:
+            await bot.promote_chat_member(
+                chat_id=chat_id,
+                user_id=target_id,
+                can_change_info=perms["adm_prof"],
+                can_delete_messages=perms["adm_del"],
+                can_restrict_members=perms["adm_ban"],
+                can_invite_users=perms["adm_inv"],
+                can_pin_messages=perms["adm_pin"],
+                can_manage_video_chats=perms["adm_stream"],
+                is_anonymous=perms["adm_anon"],
+                can_manage_topics=perms["adm_tags"]
+            )
+        except Exception as e:
+            await call.answer(f"Ошибка изменения прав: {e}", show_alert=True)
+            return
+
+        status_str = "включено ✔️" if perms[action] else "выключено ➖"
+        await call.answer(f"Право обновлено: {status_str}")
+
+    kb = build_admin_keyboard(chat_id, target_id)
+    await call.message.edit_reply_markup(reply_markup=kb)
+
+
+# --- МОДЕРАЦИЯ (МУТ, БАН, КИК, ПРЕД/ВАРН) ---
+@dp.message(F.text.lower().startswith(("мут", "+мут", "/mut", "выдать мут")))
+async def mut_cmd(message: Message):
+    if not message.reply_to_message:
+        await message.reply("Команду необходимо отправлять ответом на сообщение пользователя!")
+        return
+
+    target = message.reply_to_message.from_user
+    duration_sec, duration_str, reason = parse_punishment_args(message.text)
+
+    if not duration_sec:
+        duration_sec = 3600
+        duration_str = "1 час"
+
+    chat_title = message.chat.title or "Чате"
+    target_uname = f"@{target.username}" if target.username else target.first_name
+    mod_user = message.from_user
+    mod_uname = f"@{mod_user.username}" if mod_user.username else mod_user.first_name
+
+    try:
+        until_date = int(time.time()) + duration_sec
+        await bot.restrict_chat_member(
+            message.chat.id,
+            target.id,
+            permissions=ChatPermissions(can_send_messages=False),
+            until_date=until_date
+        )
+
+        reason_text = f"\n📄Причина: {reason}" if reason else ""
+
+        text = (
+            f"🔴Пользователь {target_uname} лишается права слова на {duration_str}\n"
+            f"🦸🏻‍♂️Модератор: {mod_uname}"
+            f"{reason_text}"
+        )
+        await message.reply(text)
+
+        asyncio.create_task(schedule_unpunish(message.chat.id, chat_title, target.id, target_uname, duration_sec, "mut"))
+    except Exception as e:
+        await message.reply(f"❌ Ошибка вынесения мута: {e}")
+
+
+@dp.message(F.text.lower().startswith(("снять мут", "говори")))
+async def unmute_cmd(message: Message):
+    if not message.reply_to_message:
+        await message.reply("Команду необходимо отправлять ответом на сообщение пользователя!")
+        return
+
+    target = message.reply_to_message.from_user
+    target_uname = f"@{target.username}" if target.username else target.first_name
+    mod_user = message.from_user
+    mod_uname = f"@{mod_user.username}" if mod_user.username else mod_user.first_name
+
+    try:
+        await bot.restrict_chat_member(
+            message.chat.id,
+            target.id,
+            permissions=ChatPermissions(
+                can_send_messages=True,
+                can_send_media_messages=True,
+                can_send_other_messages=True,
+                can_add_web_page_previews=True
+            )
+        )
+        text = (
+            f"🔵Пользователю {target_uname} сняли мут и он может спокойно общаться в чате!\n"
+            f"👮‍♀️Модератор {mod_uname}"
+        )
+        await message.reply(text)
+
+        try:
+            chat_title = message.chat.title or "Чате"
+            dm_text = (
+                f"🔵 Вам сняли мут в чате «{chat_title}» и вы можете спокойно общаться в нём!\n"
+                f"👮‍♀️Модератор {mod_uname}"
+            )
+            await bot.send_message(target.id, dm_text)
+        except Exception:
+            pass
+
+    except Exception as e:
+        await message.reply(f"❌ Ошибка снятия мута: {e}")
+
+
+@dp.message(F.text.lower().startswith(("бан", "+бан")))
+async def ban_cmd(message: Message):
+    if not message.reply_to_message:
+        await message.reply("Команду необходимо отправлять ответом на сообщение пользователя!")
+        return
+
+    target = message.reply_to_message.from_user
+    chat_title = message.chat.title or "Чате"
+    duration_sec, duration_str, reason = parse_punishment_args(message.text)
+
+    target_uname = f"@{target.username}" if target.username else target.first_name
+    mod_user = message.from_user
+    mod_uname = f"@{mod_user.username}" if mod_user.username else mod_user.first_name
+
+    reason_text = f"\n📄Причина: {reason}" if reason else ""
+
+    try:
+        if duration_sec:
+            until_date = int(time.time()) + duration_sec
+            await bot.ban_chat_member(message.chat.id, target.id, until_date=until_date)
+            text = (
+                f"🔴Пользователь {target_uname}\n"
+                f"Получает бан на {duration_str}\n"
+                f"👮‍♀️Модератор: {mod_uname}"
+                f"{reason_text}"
+            )
+            await message.reply(text)
+            asyncio.create_task(schedule_unpunish(message.chat.id, chat_title, target.id, target_uname, duration_sec, "ban"))
+        else:
+            await bot.ban_chat_member(message.chat.id, target.id)
+            text = (
+                f"🔴Пользователь {target_uname}\n"
+                f"Получает бан навсегда\n"
+                f"👮‍♀️Модератор: {mod_uname}"
+                f"{reason_text}"
+            )
+            await message.reply(text)
+    except Exception as e:
+        await message.reply(f"❌ Ошибка блокировки: {e}")
+
+
+@dp.message(F.text.lower().startswith(("разбанить", "unban")))
+async def unban_cmd(message: Message):
+    if not message.reply_to_message:
+        await message.reply("Команду необходимо отправлять ответом на сообщение пользователя!")
+        return
+
+    target = message.reply_to_message.from_user
+    target_uname = f"@{target.username}" if target.username else target.first_name
+    mod_user = message.from_user
+    mod_uname = f"@{mod_user.username}" if mod_user.username else mod_user.first_name
+
+    try:
+        await bot.unban_chat_member(message.chat.id, target.id, only_if_banned=True)
+        text = (
+            f"🔵 Пользователь {target_uname} разбанен в чате и может спокойно общаться в нём!\n"
+            f"👮‍♀️Модератор {mod_uname}"
+        )
+        await message.reply(text)
+
+        try:
+            chat_title = message.chat.title or "Чате"
+            dm_text = (
+                f"🔵 Вы разбанены в чате «{chat_title}» и можете спокойно общаться в нём!\n"
+                f"👮‍♀️Модератор {mod_uname}"
+            )
+            await bot.send_message(target.id, dm_text)
+        except Exception:
+            pass
+
+    except Exception as e:
+        await message.reply(f"❌ Ошибка разблокировки: {e}")
+
+
+@dp.message(F.text.lower().startswith(("кик", "kick")))
+async def kick_cmd(message: Message):
+    if not message.reply_to_message:
+        await message.reply("Команду необходимо отправлять ответом на сообщение пользователя!")
+        return
+
+    target = message.reply_to_message.from_user
+    try:
+        await bot.ban_chat_member(message.chat.id, target.id)
+        await bot.unban_chat_member(message.chat.id, target.id)
+        uname = f"@{target.username}" if target.username else target.first_name
+        await message.reply(f"🦵 Пользователь {uname} исключен из чата.")
+    except Exception as e:
+        await message.reply(f"❌ Ошибка исключения: {e}")
+
+
+@dp.message(F.text.lower().startswith(("пред", "варн", "+пред", "+варн")))
+async def warn_cmd(message: Message):
+    if not message.reply_to_message:
+        await message.reply("Команду необходимо отправлять ответом на сообщение пользователя!")
+        return
+
+    target = message.reply_to_message.from_user
+    db_u = db_get_user(target)
+    current_warns = db_u[7] + 1
+
+    uname = f"@{target.username}" if target.username else target.first_name
+
+    if current_warns >= 3:
+        cursor.execute("UPDATE users SET warns = 0 WHERE user_id = ?", (target.id,))
+        conn.commit()
+        try:
+            await bot.restrict_chat_member(
+                message.chat.id,
+                target.id,
+                permissions=ChatPermissions(can_send_messages=False),
+                until_date=int(time.time()) + 86400
+            )
+            chat_title = message.chat.title or "Чате"
+            asyncio.create_task(schedule_unpunish(message.chat.id, chat_title, target.id, uname, 86400, "mut"))
+            await message.reply(f"⚠️ Пользователь {uname} получил [3/3] предупреждений и отправлен в мут на 24 часа!")
+        except Exception as e:
+            await message.reply(f"❌ Ошибка автоматического наказания за варны: {e}")
+    else:
+        cursor.execute("UPDATE users SET warns = ? WHERE user_id = ?", (current_warns, target.id))
+        conn.commit()
+        await message.reply(f"⚠️ Пользователю {uname} выдано предупреждение [{current_warns}/3].")
+
+
+@dp.message(F.text.lower().startswith(("снять пред", "снять варн", "-пред", "-варн")))
+async def unwarn_cmd(message: Message):
+    if not message.reply_to_message:
+        await message.reply("Команду необходимо отправлять ответом на сообщение пользователя!")
+        return
+
+    target = message.reply_to_message.from_user
+    db_u = db_get_user(target)
+    current_warns = max(0, db_u[7] - 1)
+
+    cursor.execute("UPDATE users SET warns = ? WHERE user_id = ?", (current_warns, target.id))
+    conn.commit()
+
+    uname = f"@{target.username}" if target.username else target.first_name
+    await message.reply(f"✅ С пользователя {uname} снято предупреждение [{current_warns}/3].")
+
+
+# --- ПРАВИЛА И ПРИВЕТСТВИЯ ---
+@dp.message(F.text.lower().in_({"правила", "/rules"}))
+async def get_rules_cmd(message: Message):
+    cursor.execute("SELECT rules FROM chat_settings WHERE chat_id = ?", (message.chat.id,))
+    row = cursor.fetchone()
+    rules_text = row[0] if row else "Правила еще не были установлены."
+    await message.reply(f"📜 **Правила:**\n\n{rules_text}", parse_mode=ParseMode.MARKDOWN)
+
+
+@dp.message(F.text.startswith("+приветствие"))
+async def set_greeting(message: Message):
+    new_g = message.text.replace("+приветствие", "").strip()
+    if not new_g:
+        await message.reply("Укажите текст приветствия после команды.")
+        return
+    cursor.execute("INSERT INTO chat_settings (chat_id, greeting) VALUES (?, ?) ON CONFLICT(chat_id) DO UPDATE SET greeting = ?", (message.chat.id, new_g, new_g))
+    conn.commit()
+    await message.reply("✅ Приветствие успешно обновлено!")
+
+
+@dp.message(F.text.startswith("+правила"))
+async def set_rules(message: Message):
+    new_r = message.text.replace("+правила", "").strip()
+    if not new_r:
+        await message.reply("Укажите текст правил после команды.")
+        return
+    cursor.execute("INSERT INTO chat_settings (chat_id, rules) VALUES (?, ?) ON CONFLICT(chat_id) DO UPDATE SET rules = ?", (message.chat.id, new_r, new_r))
+    conn.commit()
+    await message.reply("✅ Правила чата обновлены!")
+
+
+# --- МАЙНИНГ С КД (2 ЧАСА) ---
+@dp.message(F.text.lower().in_({"майнинг", "майн", "ферма"}))
+async def mining_handler(message: Message):
+    user = message.from_user
+    db_user = db_get_user(user)
+
+    last_mining = db_user[5]
+    now_ts = int(time.time())
+    username_str = f"@{user.username}" if user.username else user.first_name
+
+    if now_ts - last_mining < MINING_COOLDOWN:
+        remains = MINING_COOLDOWN - (now_ts - last_mining)
+        hours = remains // 3600
+        mins = (remains % 3600) // 60
+        time_str = f"{hours:02d}:{mins:02d}"
+
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[[
+                InlineKeyboardButton(text="⚡ Сбросить КД (10 ⭐️)", callback_data="buy_skip_cd")
+            ]]
+        )
+        text = (
+            f"❌НЕУДАЧНЫЙ МАЙНИНГ! \n"
+            f"{username_str} майнить можно раз в 2 часа! \n\n"
+            f"Следующий майнинг будет доступен через {time_str}\n\n"
+            f"💰Купить babls coin можно в нашем боте - BRGROUP CHAT HELPER"
+        )
+        await message.reply(text, reply_markup=kb)
+        return
+
+    is_premium = random.random() < 0.0020
+    current_babl = db_user[3]
+    current_prem = db_user[4]
+
+    if is_premium:
+        new_prem = current_prem + 1
+        text = (
+            f"💥ОЧЕНЬ УДАЧНЫЙ МАЙНИНГ! \n"
+            f"Пользователь: {username_str} получил 1 премиум babl coins \n\n"
+            f"💰Профит за данную сделку составляет 1 премиум babls"
+        )
+        cursor.execute("UPDATE users SET premium_babl = ?, last_mining = ? WHERE user_id = ?", (new_prem, now_ts, user.id))
+    else:
+        added_babl = round(random.uniform(0.20, 1.43), 2)
+        new_babl = current_babl + added_babl
+        text = (
+            f"✅УСПЕШНЫЙ МАЙНИНГ! \n"
+            f"Пользователь: {username_str} получил {added_babl} babl coins\n\n"
+            f"💰Профит за данную сделку составляет {added_babl} babls"
+        )
+        cursor.execute("UPDATE users SET babl_coins = ?, last_mining = ? WHERE user_id = ?", (new_babl, now_ts, user.id))
+
+    conn.commit()
+    await message.reply(text)
+
+
+# --- ТОП, СТАТА И "КТО Я" ---
+@dp.message(F.text.lower().in_({"топ", "общий топ", "топ баблов", "топ баланс"}))
+async def top_babl_handler(message: Message):
+    placeholders = ",".join("?" for _ in OWNERS_IDS)
+    query = f"SELECT username, babl_coins FROM users WHERE user_id NOT IN ({placeholders}) ORDER BY babl_coins DESC LIMIT 10"
+    cursor.execute(query, tuple(OWNERS_IDS))
+    rows = cursor.fetchall()
+
+    if not rows:
+        await message.reply("🏆 Общий топ пользователей пока пуст.")
+        return
+
+    text = "🏆 **Общий топ-10 по Babl Coins:**\n\n"
+    for idx, (uname, coins) in enumerate(rows, start=1):
+        text += f"{idx}. {uname} — {coins:.2f} babls\n"
+
+    await message.reply(text, parse_mode=ParseMode.MARKDOWN)
+
+
+@dp.message(F.text.lower().in_({"кто я", "кто ты"}))
+async def whoami_handler(message: Message):
+    target = message.reply_to_message.from_user if message.reply_to_message else message.from_user
+    db_u = db_get_user(target)
+
+    rank = "Участник"
+    if message.chat.type in ("group", "supergroup"):
+        chat_member = await bot.get_chat_member(message.chat.id, target.id)
+        if chat_member.status == "creator":
+            rank = "Создатель⭐️"
+        elif chat_member.status == "administrator":
+            rank = "Администратор"
+        else:
+            rank = db_u[8]
+
+    d, w, m, a = get_user_activity(target.id, message.chat.id)
+
+    last_ts = db_u[10]
+    diff_sec = int(time.time()) - last_ts
+    if diff_sec < 60:
+        last_act = "Только что"
+    elif diff_sec < 3600:
+        last_act = f"{diff_sec // 60} минут назад"
+    else:
+        last_act = f"{diff_sec // 3600} часов назад"
+
+    uname = f"@{target.username}" if target.username else target.first_name
+
+    text = (
+        f"💥Это статистика {uname}\n"
+        f"Ранг в этом чате: {rank}\n"
+        f"Количество babl coins - {db_u[3]:.2f}\n\n"
+        f"Премиум похвала 0🌟/ похвала стандарт 0⭐️\n"
+        f"Репутация (реп) - {db_u[6]}\n"
+        f"Первое появление в этом чате: {db_u[9]}\n"
+        f"Последняя активность - {last_act}\n"
+        f"Премиум пользователь бота\n"
+        f"Общая активность в чате (день/неделя/месяц/весь) - {d} | {w} | {m} | {a}"
+    )
+    await message.reply(text)
+
+
+@dp.message(F.text.lower() == "стата")
+async def chat_stat_today(message: Message):
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    cursor.execute("SELECT u.username, m.count FROM messages_stat m JOIN users u ON m.user_id = u.user_id WHERE m.chat_id = ? AND m.date = ? ORDER BY m.count DESC LIMIT 5", (message.chat.id, today_str))
+    rows = cursor.fetchall()
+    cursor.execute("SELECT SUM(count) FROM messages_stat WHERE chat_id = ? AND date = ?", (message.chat.id, today_str))
+    total = cursor.fetchone()[0] or 0
+
+    date_formatted = datetime.now().strftime("%d августа")
+    text = f"🔵Статистика активности чата за {date_formatted}\nВсего сообщений: {total}\n🏆 Топ-5 самых активных:\n\n"
+    for idx, (uname, cnt) in enumerate(rows, start=1):
+        text += f"{idx}. {uname} — {cnt}\n"
+    if not rows:
+        text += "Нет данных за сегодня\n"
+    await message.reply(text)
+
+
+@dp.message(F.text.lower() == "стата вся")
+async def chat_stat_all(message: Message):
+    cursor.execute("SELECT u.username, SUM(m.count) as total_cnt FROM messages_stat m JOIN users u ON m.user_id = u.user_id WHERE m.chat_id = ? GROUP BY m.user_id ORDER BY total_cnt DESC LIMIT 5", (message.chat.id,))
+    rows = cursor.fetchall()
+    cursor.execute("SELECT SUM(count) FROM messages_stat WHERE chat_id = ?", (message.chat.id,))
+    total = cursor.fetchone()[0] or 0
+
+    text = f"🔵Статистика чата за все время!\nВсего сообщений: {total}\n🏆Топ-5 самых активных:\n\n"
+    for idx, (uname, cnt) in enumerate(rows, start=1):
+        text += f"{idx}. {uname} - {cnt}\n"
+    await message.reply(text)
+
+
+@dp.message(F.text.lower() == "бот")
+async def bot_greeting_trigger(message: Message):
+    try:
+        await message.react([ReactionTypeEmoji(emoji="🤖")])
+    except Exception:
+        pass
+
+    cursor.execute("SELECT greeting FROM chat_settings WHERE chat_id = ?", (message.chat.id,))
+    row = cursor.fetchone()
+    text = row[0] if row else "Приветствуем вас в нашем чат боте BRGROUP!"
+    await message.reply(text, reply_markup=get_main_menu_keyboard(message.from_user.id) if message.chat.type == "private" else None)
+
+
+# --- ЗАПУСК ---
+async def main():
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
